@@ -9,16 +9,35 @@
 
 ## 這個工具做什麼
 
+```mermaid
+flowchart LR
+    FB[("Facebook<br/>Graph API")]
+    LLM[["Anthropic API<br/>Claude"]]
+    Human(["人工複核<br/>Meta Business Suite"])
+
+    subgraph local["本機（單一管理者，全碟加密）"]
+        direction LR
+        Fetch["fb/<br/>擷取・分頁・退避"]
+        DB[("storage/<br/>SQLite")]
+        Rules["classify/rules<br/>規則前篩"]
+        Cls["classify/llm<br/>LLM 分類"]
+        Merge["classify/merge<br/>取最高嚴重度"]
+        Report["report/<br/>Excel 報表"]
+        Cfg["config/<br/>詞表・判讀背景"]
+        Prompt["prompts/<br/>提示詞（版本化）"]
+    end
+
+    FB -->|"貼文・留言<br/>（含已隱藏）"| Fetch --> DB
+    DB --> Rules --> Cls --> Merge --> DB
+    Cfg -.-> Rules
+    Cfg -.-> Cls
+    Prompt -.-> Cls
+    Cls <-->|"留言文字＋貼文脈絡"| LLM
+    DB --> Report -->|"依嚴重度排序<br/>附留言連結"| Human
 ```
-Facebook Graph API
-      ↓  擷取貼文與留言（含已隱藏者）
-   SQLite
-      ↓  規則前篩（空白／個資／廣告）
-      ↓  LLM 分類（人身攻擊、機構謾罵、嘲諷、政治…）
-   Excel 報表
-      ↓  依嚴重度排序，附直達 Facebook 的留言連結
-   人工複核
-```
+
+全專案**只有分類步驟呼叫 LLM**（`classify/llm.py`）。擷取、前篩、重複偵測、報表、評估皆為確定性程式。
+系統不回寫 Facebook —— 所有處置由人工執行。
 
 實測規模：**4,199 則貼文、14,664 則留言 → 776 則需關注**（2015-08 ～ 2026-10）。
 
@@ -120,6 +139,57 @@ scripts/monthly-update.sh
 每次修改提示詞都須重跑評估並記錄於 [docs/eval-log.md](docs/eval-log.md)，避免無據調參。
 
 ## 架構
+
+### 分類流程（`smc classify`）
+
+```mermaid
+flowchart TD
+    A["未分類留言"] --> B["規則前篩 rules.py<br/>網址・身分證（檢查碼）・手機・病歷號<br/>廣告／自傷／政治詞表<br/>24h 內同內容 ≥5 次且 ≥8 字"]
+    B --> C{"可安全跳過 LLM？<br/>無文字，或廣告且加 --skip-llm-on-spam"}
+    C -->|是| D["以規則結果定案<br/>engine = rules"]
+    C -->|否| E["依貼文分組切批（每批 20 則）<br/>附貼文前 200 字、父留言前 50 字"]
+    E --> F["Claude 結構化輸出<br/>系統提示詞 = classify_v3 + context.md（快取）<br/>每則：labels[label, severity]、rationale"]
+    F --> G{"解析成功？"}
+    G -->|"否，重試一次後仍失敗"| H["標記失敗<br/>--retry-failed 重跑"]
+    G -->|是| I["merge.py：規則 ∪ LLM<br/>同標籤取最高嚴重度<br/>politics 不計入整體嚴重度"]
+    I --> J[("classifications<br/>engine = rules+llm:模型<br/>model_version = 提示詞/規則版本")]
+    D --> J
+```
+
+自傷與重複內容的規則命中只會**強制**送 LLM 並提高優先序，不會讓留言跳過 LLM。
+餘額不足、金鑰無效等錯誤會中止整批，已完成的批次已逐批寫入，重跑即續跑。
+
+### 例行更新流程（`scripts/monthly-update.sh`）
+
+```mermaid
+flowchart TD
+    S["smc status"] --> P["1. fetch posts --all<br/>刷新全部貼文與 FB 回報的留言數"]
+    P --> C["2. fetch comments --changed-only<br/>只重抓留言數有變動的貼文"]
+    C --> Q{"距上次全量重掃 > 90 天？"}
+    Q -->|是| R["3. fetch comments --full-rescan<br/>安全網"]
+    Q -->|否| K
+    R --> K["4a. classify --dry-run<br/>count_tokens 報價"]
+    K --> Y{"確認費用？<br/>--yes 略過詢問"}
+    Y -->|是| L["4b. classify"]
+    Y -->|否| X["結束"]
+    L --> M["4c. report --since 上次產表日"]
+    M --> O["data/reports/*.xlsx<br/>全程日誌 data/logs/"]
+```
+
+### 資料表
+
+```mermaid
+erDiagram
+    pages ||--o{ posts : has
+    posts ||--o{ comments : has
+    comments ||--o{ comments : "parent_id（回覆）"
+    comments ||--o| classifications : "分類結果"
+    comments ||--o| reviews : "複核（M8，尚未使用）"
+```
+
+另有 `sync_runs` 記錄每次擷取的範圍與結果，供對帳與 `smc status` 使用，與上述各表無外鍵關聯。
+
+### 目錄
 
 ```
 src/smc/
